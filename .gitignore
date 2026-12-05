@@ -1,0 +1,12 @@
+/target/
+/data/
+*.exe
+*.pdb
+*.zip
+*.tmp
+*.log
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+.DS_Store
