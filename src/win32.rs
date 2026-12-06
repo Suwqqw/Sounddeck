@@ -3,35 +3,49 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_SZ,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyNameTextW, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
     INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MAPVK_VSC_TO_VK_EX, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT,
+};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, MF_SEPARATOR, MF_STRING, MSG,
-    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON,
+    HWND_MESSAGE, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSW,
 };
 
 #[derive(Debug, Clone)]
@@ -575,10 +589,355 @@ impl HotkeyCaptureSession {
     }
 }
 
+const RI_KEY_BREAK_FLAG: u16 = 0x0001;
+const RI_KEY_E0_FLAG: u16 = 0x0002;
+const RAW_TIMER_ID: usize = 1;
+const RAW_TIMER_MS: u32 = 12;
+
+pub(crate) fn normalize_raw_keyboard_vk(vkey: u16, make_code: u16, flags: u16) -> Option<u16> {
+    if vkey == 0 || vkey >= 0xFF {
+        return None;
+    }
+    let is_e0 = (flags & RI_KEY_E0_FLAG) != 0;
+    match vkey {
+        0x10 => {
+            let mapped = unsafe { MapVirtualKeyW(make_code as u32, MAPVK_VSC_TO_VK_EX) } as u16;
+            Some(if mapped != 0 { mapped } else { 0xA0 })
+        }
+        0x11 => Some(if is_e0 { 0xA3 } else { 0xA2 }),
+        0x12 => Some(if is_e0 { 0xA5 } else { 0xA4 }),
+        _ => Some(vkey),
+    }
+}
+
+pub(crate) fn extract_raw_mouse_transitions(button_flags: u16) -> Vec<(u16, bool)> {
+    const MAP: &[(u16, u16, bool)] = &[
+        (0x0010, 0x04, true),
+        (0x0020, 0x04, false),
+        (0x0040, 0x05, true),
+        (0x0080, 0x05, false),
+        (0x0100, 0x06, true),
+        (0x0200, 0x06, false),
+    ];
+    let mut out = Vec::new();
+    for &(mask, vk, down) in MAP {
+        if (button_flags & mask) != 0 {
+            out.push((vk, down));
+        }
+    }
+    out
+}
+
+struct RawHotkeyState {
+    table: Arc<Mutex<Arc<HotkeyTable>>>,
+    suspended: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    action_tx: mpsc::Sender<HotkeyAction>,
+    ctx: egui::Context,
+    active_sounds: HashSet<String>,
+    still_down: HashSet<String>,
+    prev_tags: HashSet<String>,
+    tag_buf: String,
+    raw_down: [bool; 256],
+    raw_misses: [u8; 256],
+    just_released: [bool; 256],
+}
+
+impl RawHotkeyState {
+    fn key_down(&self, vk: u16) -> bool {
+        let idx = vk as usize;
+        if idx >= 256 || self.just_released[idx] {
+            return false;
+        }
+        self.raw_down[idx] || is_vk_down(vk)
+    }
+
+    fn current_mods(&self) -> (bool, bool, bool, bool) {
+        let ctrl = self.key_down(0xA2) || self.key_down(0xA3) || self.key_down(0x11);
+        let alt = self.key_down(0xA4) || self.key_down(0xA5) || self.key_down(0x12);
+        let shift = self.key_down(0xA0) || self.key_down(0xA1) || self.key_down(0x10);
+        let win = self.key_down(0x5B) || self.key_down(0x5C);
+        (ctrl, alt, shift, win)
+    }
+
+    fn clear_pressed_cache(&mut self) {
+        self.active_sounds.clear();
+        self.still_down.clear();
+        self.prev_tags.clear();
+        self.raw_down.fill(false);
+        self.raw_misses.fill(0);
+        self.just_released.fill(false);
+    }
+
+    fn reconcile_stuck_keys(&mut self) {
+        for vk in 1usize..255 {
+            if !self.raw_down[vk] {
+                continue;
+            }
+            if is_vk_down(vk as u16) {
+                self.raw_misses[vk] = 0;
+            } else {
+                self.raw_misses[vk] = self.raw_misses[vk].saturating_add(1);
+                if self.raw_misses[vk] >= 3 {
+                    self.raw_down[vk] = false;
+                    self.raw_misses[vk] = 0;
+                }
+            }
+        }
+    }
+
+    fn evaluate(&mut self) {
+        const NUM_TAGS: [&str; 9] = [
+            "num:1", "num:2", "num:3", "num:4", "num:5", "num:6", "num:7", "num:8", "num:9",
+        ];
+
+        if self.stop_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.suspended.load(Ordering::Relaxed) {
+            self.active_sounds.clear();
+            self.prev_tags.clear();
+            return;
+        }
+
+        let tbl = Arc::clone(&*self.table.lock().unwrap());
+        let (ctrl, alt, shift, win) = self.current_mods();
+
+        // Toggle global hotkeys shortcut stays active even when hotkeys are disabled.
+        if let Some(p) = parse_hotkey(&tbl.toggle_hotkeys) {
+            let down = hotkey_matches_state(p, ctrl, alt, shift, win, self.key_down(p.vk));
+            if down {
+                if !self.prev_tags.contains("toggle_hk") {
+                    self.prev_tags.insert("toggle_hk".to_string());
+                    let _ = self.action_tx.send(HotkeyAction::ToggleHotkeys);
+                    self.ctx.request_repaint();
+                }
+            } else {
+                self.prev_tags.remove("toggle_hk");
+            }
+        }
+
+        if !tbl.enabled {
+            self.active_sounds.clear();
+            return;
+        }
+
+        let special_list: &[(&str, &str, HotkeyAction)] = &[
+            ("stop", &tbl.stop_all, HotkeyAction::StopAll),
+            ("pause", &tbl.pause_resume, HotkeyAction::TogglePause),
+            ("next", &tbl.play_next, HotkeyAction::PlayNext),
+            ("prev", &tbl.play_prev, HotkeyAction::PlayPrev),
+            ("rand", &tbl.play_random, HotkeyAction::PlayRandom),
+            ("mode", &tbl.cycle_play_mode, HotkeyAction::CyclePlayMode),
+            ("autokey", &tbl.toggle_auto_keys, HotkeyAction::ToggleAutoKeys),
+            ("rec", &tbl.toggle_record, HotkeyAction::ToggleRecord),
+            ("volup", &tbl.volume_up, HotkeyAction::VolumeUp),
+            ("voldn", &tbl.volume_down, HotkeyAction::VolumeDown),
+        ];
+
+        for (tag, hk_str, act) in special_list {
+            if let Some(p) = parse_hotkey(hk_str) {
+                let down = hotkey_matches_state(p, ctrl, alt, shift, win, self.key_down(p.vk));
+                if down {
+                    if !self.prev_tags.contains(*tag) {
+                        self.prev_tags.insert((*tag).to_string());
+                        let _ = self.action_tx.send(act.clone());
+                        self.ctx.request_repaint();
+                    }
+                } else {
+                    self.prev_tags.remove(*tag);
+                }
+            } else {
+                self.prev_tags.remove(*tag);
+            }
+        }
+
+        for (cid, hk_str) in &tbl.category_bindings {
+            self.tag_buf.clear();
+            let _ = write!(&mut self.tag_buf, "cat:{cid}");
+            if let Some(p) = parse_hotkey(hk_str) {
+                let down = hotkey_matches_state(p, ctrl, alt, shift, win, self.key_down(p.vk));
+                if down {
+                    if !self.prev_tags.contains(self.tag_buf.as_str()) {
+                        self.prev_tags.insert(self.tag_buf.clone());
+                        let _ = self.action_tx.send(HotkeyAction::PlayCategoryRandom {
+                            category_id: cid.clone(),
+                        });
+                        self.ctx.request_repaint();
+                    }
+                } else {
+                    self.prev_tags.remove(self.tag_buf.as_str());
+                }
+            } else {
+                self.prev_tags.remove(self.tag_buf.as_str());
+            }
+        }
+
+        if tbl.numpad_enabled {
+            let need_ctrl = tbl.numpad_modifier.eq_ignore_ascii_case("ctrl");
+            let need_alt = tbl.numpad_modifier.eq_ignore_ascii_case("alt");
+            let need_shift = tbl.numpad_modifier.eq_ignore_ascii_case("shift");
+            for digit in 1usize..=9 {
+                let vk = 0x60 + digit as u16;
+                let tag = NUM_TAGS[digit - 1];
+                let down = ctrl == need_ctrl
+                    && alt == need_alt
+                    && shift == need_shift
+                    && !win
+                    && self.key_down(vk);
+                if down {
+                    if !self.prev_tags.contains(tag) {
+                        self.prev_tags.insert(tag.to_string());
+                        let _ = self
+                            .action_tx
+                            .send(HotkeyAction::NumpadSlot { slot_1_to_9: digit });
+                        self.ctx.request_repaint();
+                    }
+                } else {
+                    self.prev_tags.remove(tag);
+                }
+            }
+        }
+
+        self.still_down.clear();
+        for (sid, hk_str, hold) in &tbl.sound_bindings {
+            if let Some(p) = parse_hotkey(hk_str) {
+                let down = hotkey_matches_state(p, ctrl, alt, shift, win, self.key_down(p.vk));
+                if down {
+                    self.still_down.insert(sid.clone());
+                    if !self.active_sounds.contains(sid) {
+                        let _ = self.action_tx.send(HotkeyAction::PlaySound {
+                            id: sid.clone(),
+                            hold: *hold,
+                        });
+                        self.ctx.request_repaint();
+                    }
+                } else if *hold && self.active_sounds.contains(sid) {
+                    let _ = self
+                        .action_tx
+                        .send(HotkeyAction::StopHeldSound { id: sid.clone() });
+                    self.ctx.request_repaint();
+                }
+            }
+        }
+        std::mem::swap(&mut self.active_sounds, &mut self.still_down);
+    }
+
+    unsafe fn handle_raw_input(&mut self, hraw: HRAWINPUT) {
+        let mut size: u32 = 0;
+        let hdr_size = size_of::<RAWINPUTHEADER>() as u32;
+        if unsafe { GetRawInputData(hraw, RID_INPUT, std::ptr::null_mut(), &mut size, hdr_size) }
+            != 0
+            || size == 0
+        {
+            return;
+        }
+
+        let mut stack_buf = [0u8; 128];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        let ptr: *mut u8 = if (size as usize) <= stack_buf.len() {
+            stack_buf.as_mut_ptr()
+        } else {
+            heap_buf.resize(size as usize, 0);
+            heap_buf.as_mut_ptr()
+        };
+
+        let read = unsafe { GetRawInputData(hraw, RID_INPUT, ptr.cast(), &mut size, hdr_size) };
+        if read == u32::MAX || read < hdr_size {
+            return;
+        }
+
+        let raw = unsafe { &*(ptr.cast::<RAWINPUT>()) };
+        let mut changed = false;
+        let mut released_vks: Vec<u16> = Vec::new();
+
+        if raw.header.dwType == RIM_TYPEKEYBOARD {
+            let kb = unsafe { raw.data.keyboard };
+            if let Some(vk) = normalize_raw_keyboard_vk(kb.VKey, kb.MakeCode, kb.Flags) {
+                let is_up = (kb.Flags & RI_KEY_BREAK_FLAG) != 0;
+                let idx = vk as usize;
+                self.raw_down[idx] = !is_up;
+                self.raw_misses[idx] = 0;
+                if is_up {
+                    self.just_released[idx] = true;
+                    released_vks.push(vk);
+                } else {
+                    self.just_released[idx] = false;
+                }
+                changed = true;
+            }
+        } else if raw.header.dwType == RIM_TYPEMOUSE {
+            let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+            for (vk, down) in extract_raw_mouse_transitions(btn_flags) {
+                let idx = vk as usize;
+                self.raw_down[idx] = down;
+                self.raw_misses[idx] = 0;
+                if !down {
+                    self.just_released[idx] = true;
+                    released_vks.push(vk);
+                } else {
+                    self.just_released[idx] = false;
+                }
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.evaluate();
+            for vk in released_vks {
+                self.just_released[vk as usize] = false;
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn raw_input_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RawHotkeyState };
+    if msg == WM_INPUT && !ptr.is_null() {
+        let state = unsafe { &mut *ptr };
+        unsafe { state.handle_raw_input(lparam as HRAWINPUT) };
+        return 0;
+    } else if msg == WM_TIMER && !ptr.is_null() {
+        let state = unsafe { &mut *ptr };
+        if state.stop_flag.load(Ordering::Relaxed) {
+            unsafe { DestroyWindow(hwnd) };
+            return 0;
+        }
+        if state.suspended.load(Ordering::Relaxed) {
+            state.clear_pressed_cache();
+        } else {
+            state.reconcile_stuck_keys();
+            state.evaluate();
+        }
+        return 0;
+    } else if msg == WM_CLOSE {
+        unsafe { DestroyWindow(hwnd) };
+        return 0;
+    } else if msg == WM_DESTROY {
+        unsafe {
+            KillTimer(hwnd, RAW_TIMER_ID);
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            PostQuitMessage(0);
+        }
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[derive(Clone)]
 pub struct GlobalHotkeyMonitor {
     table: Arc<Mutex<Arc<HotkeyTable>>>,
     suspended: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    hwnd: Arc<AtomicUsize>,
 }
 
 impl GlobalHotkeyMonitor {
@@ -589,154 +948,109 @@ impl GlobalHotkeyMonitor {
         let table = Arc::new(Mutex::new(Arc::new(HotkeyTable::default())));
         let suspended = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let hwnd_holder = Arc::new(AtomicUsize::new(0));
 
         let tbl_ref = Arc::clone(&table);
         let sus_ref = Arc::clone(&suspended);
         let stp_ref = Arc::clone(&stop_flag);
+        let hwnd_clone = Arc::clone(&hwnd_holder);
 
-        thread::spawn(move || {
-            let mut active_sounds: HashSet<String> = HashSet::new();
-            let mut still_down: HashSet<String> = HashSet::new();
-            let mut prev_tags: HashSet<String> = HashSet::new();
-            let mut tag_buf = String::with_capacity(64);
-            const NUM_TAGS: [&str; 9] = [
-                "num:1", "num:2", "num:3", "num:4", "num:5", "num:6", "num:7", "num:8", "num:9",
-            ];
+        thread::spawn(move || unsafe {
+            let class_name = to_wide("SounddeckRawHotkeySinkClass");
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(raw_input_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
 
-            while !stp_ref.load(Ordering::Relaxed) {
-                if sus_ref.load(Ordering::Relaxed) {
-                    active_sounds.clear();
-                    prev_tags.clear();
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                to_wide("SounddeckRawHotkeySink").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            );
+
+            let mut state = Box::new(RawHotkeyState {
+                table: tbl_ref,
+                suspended: sus_ref,
+                stop_flag: stp_ref.clone(),
+                action_tx,
+                ctx,
+                active_sounds: HashSet::new(),
+                still_down: HashSet::new(),
+                prev_tags: HashSet::new(),
+                tag_buf: String::with_capacity(64),
+                raw_down: [false; 256],
+                raw_misses: [0; 256],
+                just_released: [false; 256],
+            });
+
+            if hwnd.is_null() {
+                while !stp_ref.load(Ordering::Relaxed) {
+                    state.reconcile_stuck_keys();
+                    state.evaluate();
+                    thread::sleep(Duration::from_millis(RAW_TIMER_MS as u64));
                 }
-
-                let tbl = Arc::clone(&*tbl_ref.lock().unwrap());
-                let (ctrl, alt, shift, win) = current_mods();
-
-                // Toggle global hotkeys shortcut stays active even when hotkeys are disabled.
-                if let Some(p) = parse_hotkey(&tbl.toggle_hotkeys) {
-                    let down = hotkey_matches_state(p, ctrl, alt, shift, win, is_vk_down(p.vk));
-                    if down {
-                        if !prev_tags.contains("toggle_hk") {
-                            prev_tags.insert("toggle_hk".to_string());
-                            let _ = action_tx.send(HotkeyAction::ToggleHotkeys);
-                            ctx.request_repaint();
-                        }
-                    } else {
-                        prev_tags.remove("toggle_hk");
-                    }
-                }
-
-                if !tbl.enabled {
-                    active_sounds.clear();
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-
-                let special_list: &[(&str, &str, HotkeyAction)] = &[
-                    ("stop", &tbl.stop_all, HotkeyAction::StopAll),
-                    ("pause", &tbl.pause_resume, HotkeyAction::TogglePause),
-                    ("next", &tbl.play_next, HotkeyAction::PlayNext),
-                    ("prev", &tbl.play_prev, HotkeyAction::PlayPrev),
-                    ("rand", &tbl.play_random, HotkeyAction::PlayRandom),
-                    ("mode", &tbl.cycle_play_mode, HotkeyAction::CyclePlayMode),
-                    ("autokey", &tbl.toggle_auto_keys, HotkeyAction::ToggleAutoKeys),
-                    ("rec", &tbl.toggle_record, HotkeyAction::ToggleRecord),
-                    ("volup", &tbl.volume_up, HotkeyAction::VolumeUp),
-                    ("voldn", &tbl.volume_down, HotkeyAction::VolumeDown),
-                ];
-
-                for (tag, hk_str, act) in special_list {
-                    if let Some(p) = parse_hotkey(hk_str) {
-                        let down = hotkey_matches_state(p, ctrl, alt, shift, win, is_vk_down(p.vk));
-                        if down {
-                            if !prev_tags.contains(*tag) {
-                                prev_tags.insert((*tag).to_string());
-                                let _ = action_tx.send(act.clone());
-                                ctx.request_repaint();
-                            }
-                        } else {
-                            prev_tags.remove(*tag);
-                        }
-                    } else {
-                        prev_tags.remove(*tag);
-                    }
-                }
-
-                for (cid, hk_str) in &tbl.category_bindings {
-                    tag_buf.clear();
-                    let _ = write!(&mut tag_buf, "cat:{cid}");
-                    if let Some(p) = parse_hotkey(hk_str) {
-                        let down = hotkey_matches_state(p, ctrl, alt, shift, win, is_vk_down(p.vk));
-                        if down {
-                            if !prev_tags.contains(tag_buf.as_str()) {
-                                prev_tags.insert(tag_buf.clone());
-                                let _ = action_tx.send(HotkeyAction::PlayCategoryRandom {
-                                    category_id: cid.clone(),
-                                });
-                                ctx.request_repaint();
-                            }
-                        } else {
-                            prev_tags.remove(tag_buf.as_str());
-                        }
-                    } else {
-                        prev_tags.remove(tag_buf.as_str());
-                    }
-                }
-
-                if tbl.numpad_enabled {
-                    let need_ctrl = tbl.numpad_modifier.eq_ignore_ascii_case("ctrl");
-                    let need_alt = tbl.numpad_modifier.eq_ignore_ascii_case("alt");
-                    let need_shift = tbl.numpad_modifier.eq_ignore_ascii_case("shift");
-                    for digit in 1usize..=9 {
-                        let vk = 0x60 + digit as u16;
-                        let tag = NUM_TAGS[digit - 1];
-                        let down = ctrl == need_ctrl
-                            && alt == need_alt
-                            && shift == need_shift
-                            && !win
-                            && is_vk_down(vk);
-                        if down {
-                            if !prev_tags.contains(tag) {
-                                prev_tags.insert(tag.to_string());
-                                let _ = action_tx.send(HotkeyAction::NumpadSlot { slot_1_to_9: digit });
-                                ctx.request_repaint();
-                            }
-                        } else {
-                            prev_tags.remove(tag);
-                        }
-                    }
-                }
-
-                still_down.clear();
-                for (sid, hk_str, hold) in &tbl.sound_bindings {
-                    if let Some(p) = parse_hotkey(hk_str) {
-                        let down = hotkey_matches_state(p, ctrl, alt, shift, win, is_vk_down(p.vk));
-                        if down {
-                            still_down.insert(sid.clone());
-                            if !active_sounds.contains(sid) {
-                                let _ = action_tx.send(HotkeyAction::PlaySound {
-                                    id: sid.clone(),
-                                    hold: *hold,
-                                });
-                                ctx.request_repaint();
-                            }
-                        } else if *hold && active_sounds.contains(sid) {
-                            let _ = action_tx.send(HotkeyAction::StopHeldSound { id: sid.clone() });
-                            ctx.request_repaint();
-                        }
-                    }
-                }
-                std::mem::swap(&mut active_sounds, &mut still_down);
-                thread::sleep(Duration::from_millis(16));
+                return;
             }
+
+            hwnd_clone.store(hwnd as usize, Ordering::Release);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+
+            // Register keyboard + mouse Raw Input sinks so keys fire even behind fullscreen/DirectInput games.
+            let devices = [
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x06,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                },
+            ];
+            let _ = RegisterRawInputDevices(
+                devices.as_ptr(),
+                devices.len() as u32,
+                size_of::<RAWINPUTDEVICE>() as u32,
+            );
+            SetTimer(hwnd, RAW_TIMER_ID, RAW_TIMER_MS, None);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while !stp_ref.load(Ordering::Relaxed)
+                && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            hwnd_clone.store(0, Ordering::Release);
         });
 
         Self {
             table,
             suspended,
             stop_flag,
+            hwnd: hwnd_holder,
         }
     }
 
@@ -750,6 +1064,12 @@ impl GlobalHotkeyMonitor {
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+            }
+        }
     }
 }
 
@@ -1156,23 +1476,117 @@ unsafe fn create_studio_hicon() -> HICON {
     unsafe { CreateIcon(std::ptr::null_mut(), 32, 32, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
 }
 
+static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+fn release_single_instance_mutex() {
+    let raw = SINGLE_INSTANCE_MUTEX.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe { CloseHandle(raw as HANDLE) };
+    }
+}
+
 /// Ensures only one instance runs; returns true if this process owns the mutex.
 pub fn acquire_single_instance_or_focus(window_title: &str) -> bool {
     let mutex_name = to_wide("Local\\SounddeckOfflineRustMutex");
-    unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
-        if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            CloseHandle(handle);
-            let hwnd = FindWindowW(std::ptr::null(), to_wide(window_title).as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_SHOW);
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
+    let wait_relaunch = std::env::args().any(|a| a == "--wait-instance");
+    let attempts = if wait_relaunch { 35 } else { 1 };
+
+    for attempt in 0..attempts {
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+            if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                if attempt + 1 < attempts {
+                    thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                let hwnd = FindWindowW(std::ptr::null(), to_wide(window_title).as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+                return false;
             }
-            return false;
+            SINGLE_INSTANCE_MUTEX.store(handle as isize, Ordering::Release);
+            return true;
         }
     }
-    true
+    false
+}
+
+unsafe fn is_token_elevated(process_handle: HANDLE) -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
+    let mut ret_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+/// Returns true when Sounddeck itself is running with Administrator privileges.
+pub fn is_process_elevated() -> bool {
+    unsafe { is_token_elevated(GetCurrentProcess()) }
+}
+
+/// Returns true when the current foreground window belongs to an elevated process (UIPI blocker).
+pub fn is_foreground_elevated() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            // ERROR_ACCESS_DENIED when querying a higher-privilege/anti-cheat process strongly indicates elevation.
+            return !is_process_elevated() && GetLastError() == 5;
+        }
+        let elevated = is_token_elevated(proc_handle);
+        CloseHandle(proc_handle);
+        elevated
+    }
+}
+
+/// Launches an elevated copy of Sounddeck via Windows UAC and releases the mutex if accepted.
+pub fn relaunch_as_admin() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Путь к exe не найден: {e}"))?;
+    let w_verb = to_wide("runas");
+    let w_file = to_wide(&exe.to_string_lossy());
+    let w_args = to_wide("--wait-instance");
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            w_verb.as_ptr(),
+            w_file.as_ptr(),
+            w_args.as_ptr(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    } as isize;
+
+    if rc <= 32 {
+        return Err("Перезапуск от администратора отменён или заблокирован.".to_string());
+    }
+    release_single_instance_mutex();
+    Ok(())
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -1542,5 +1956,27 @@ mod tests {
         assert!(format_hotkey_compact("Mouse4").contains("Мышь 4"));
         assert!(hotkey_tooltip("Ctrl+K").contains("VK 75"));
         assert!(parse_hotkey("NonExistentKey").is_none());
+    }
+
+    #[test]
+    fn raw_input_vk_and_mouse_mapping() {
+        assert_eq!(normalize_raw_keyboard_vk(0x11, 0x1D, 0), Some(0xA2));
+        assert_eq!(
+            normalize_raw_keyboard_vk(0x11, 0x1D, RI_KEY_E0_FLAG),
+            Some(0xA3)
+        );
+        assert_eq!(normalize_raw_keyboard_vk(0x12, 0x38, 0), Some(0xA4));
+        assert_eq!(
+            normalize_raw_keyboard_vk(0x12, 0x38, RI_KEY_E0_FLAG),
+            Some(0xA5)
+        );
+        assert_eq!(normalize_raw_keyboard_vk(0xFF, 0, 0), None);
+        assert_eq!(normalize_raw_keyboard_vk(0x70, 0x3B, 0), Some(0x70));
+
+        assert_eq!(extract_raw_mouse_transitions(0x0010), vec![(0x04, true)]);
+        assert_eq!(
+            extract_raw_mouse_transitions(0x0040 | 0x0200),
+            vec![(0x05, true), (0x06, false)]
+        );
     }
 }

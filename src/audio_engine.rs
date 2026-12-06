@@ -30,7 +30,6 @@ pub struct ActiveVoiceInfo {
     pub position_sec: f32,
     pub duration_sec: f32,
     pub paused: bool,
-    pub triggered_by_hotkey: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -558,6 +557,15 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(StreamCmd::StartVoiceTest { mic_device });
     }
 
+    pub fn ptt_voice_active(&self, only_hotkey: bool) -> bool {
+        let voices = self.shared.voices.lock().unwrap();
+        if only_hotkey {
+            voices.iter().any(|v| v.triggered_by_hotkey)
+        } else {
+            !voices.is_empty()
+        }
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         let active_voices = {
             let voices = self.shared.voices.lock().unwrap();
@@ -575,7 +583,6 @@ impl AudioEngine {
                         position_sec: pos,
                         duration_sec: dur,
                         paused: v.paused,
-                        triggered_by_hotkey: v.triggered_by_hotkey,
                     }
                 })
                 .collect::<Vec<_>>()

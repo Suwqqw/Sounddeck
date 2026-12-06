@@ -8,12 +8,13 @@ use crate::audio_engine::{
 use crate::model::{
     clean_win_path, export_portable_bundle, export_spl_string, import_from_installed_soundpad,
     import_spl_file, is_supported_audio, list_backups, load_library, new_short_id,
-    restore_backup_file, save_library, AutoKeyMode, Category, LibraryData, LibraryPaths,
-    SortColumn, SoundItem, ViewMode,
+    restore_backup_file, save_library, AppSettings, AutoKeyMode, Category, LibraryData,
+    LibraryPaths, PlayMode, SortColumn, SoundItem, ViewMode,
 };
 use crate::win32::{
     detect_installed_soundpad, download_and_launch_vbcable_installer, format_hotkey_compact,
-    format_hotkey_human, hotkey_tooltip, normalize_hotkey, open_windows_recording_settings,
+    format_hotkey_human, hotkey_tooltip, is_foreground_elevated, is_process_elevated,
+    normalize_hotkey, open_windows_recording_settings, relaunch_as_admin,
     set_windows_audio_routing, AutoKeyController, CapturePoll, GlobalHotkeyMonitor, HotkeyAction,
     HotkeyCaptureSession, HotkeyTable, TrayCommand, TrayController,
 };
@@ -22,7 +23,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,16 +128,265 @@ impl ThemeColors {
     }
 }
 
+#[derive(Clone)]
+struct SharedPlaybackState {
+    sounds: Vec<SoundItem>,
+    categories: Vec<Category>,
+    settings: AppSettings,
+    visible_ids: Vec<String>,
+    selected_id: Option<String>,
+    filter_category_id: Option<String>,
+}
+
+enum UiSyncEvent {
+    PlayedSound {
+        id: String,
+        select: bool,
+    },
+    MissingSound(String),
+    PlayModeChanged(PlayMode),
+    HotkeysToggled(bool),
+    AutoKeysToggled(bool),
+    PrimaryVolumeChanged(u16),
+    ToggleRecord,
+    ErrorToast(String),
+}
+
+fn build_hotkey_table(
+    sounds: &[SoundItem],
+    categories: &[Category],
+    s: &AppSettings,
+) -> HotkeyTable {
+    HotkeyTable {
+        enabled: s.hotkeys_enabled,
+        sound_bindings: sounds
+            .iter()
+            .filter(|x| !x.hotkey.is_empty() && !x.missing)
+            .map(|x| (x.id.clone(), x.hotkey.clone(), x.hotkey_hold))
+            .collect(),
+        category_bindings: categories
+            .iter()
+            .filter(|c| !c.hotkey.is_empty())
+            .map(|c| (c.id.clone(), c.hotkey.clone()))
+            .collect(),
+        numpad_enabled: s.numpad_grid.enabled,
+        numpad_modifier: s.numpad_grid.modifier.clone(),
+        stop_all: s.special_hotkeys.stop_all.clone(),
+        pause_resume: s.special_hotkeys.pause_resume.clone(),
+        play_next: s.special_hotkeys.play_next.clone(),
+        play_prev: s.special_hotkeys.play_prev.clone(),
+        play_random: s.special_hotkeys.play_random.clone(),
+        cycle_play_mode: s.special_hotkeys.cycle_play_mode.clone(),
+        toggle_hotkeys: s.special_hotkeys.toggle_hotkeys.clone(),
+        toggle_auto_keys: s.special_hotkeys.toggle_auto_keys.clone(),
+        toggle_record: s.special_hotkeys.toggle_record.clone(),
+        volume_up: s.special_hotkeys.volume_up.clone(),
+        volume_down: s.special_hotkeys.volume_down.clone(),
+    }
+}
+
+fn next_xorshift_index(seed: &mut u64, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    (x as usize) % len
+}
+
+fn play_background_sound(
+    engine: &AudioEngine,
+    state: &Arc<Mutex<SharedPlaybackState>>,
+    ui_tx: &mpsc::Sender<UiSyncEvent>,
+    id: &str,
+    hold: bool,
+    select: bool,
+    last_played_id: &mut Option<String>,
+) {
+    let (item_opt, settings) = {
+        let mut st = state.lock().unwrap();
+        if select {
+            st.selected_id = Some(id.to_string());
+        }
+        (
+            st.sounds.iter().find(|s| s.id == id).cloned(),
+            st.settings.clone(),
+        )
+    };
+    let Some(item) = item_opt else {
+        return;
+    };
+    match engine.play_sound(&item, &settings, hold, true, 0.0) {
+        Ok(()) => {
+            *last_played_id = Some(id.to_string());
+            let _ = ui_tx.send(UiSyncEvent::PlayedSound {
+                id: id.to_string(),
+                select,
+            });
+        }
+        Err(err) => {
+            if !Path::new(&item.path).is_file() {
+                let _ = ui_tx.send(UiSyncEvent::MissingSound(id.to_string()));
+            }
+            let _ = ui_tx.send(UiSyncEvent::ErrorToast(err));
+        }
+    }
+}
+
+fn process_background_hotkey(
+    act: HotkeyAction,
+    engine: &AudioEngine,
+    hotkeys: &GlobalHotkeyMonitor,
+    state: &Arc<Mutex<SharedPlaybackState>>,
+    ui_tx: &mpsc::Sender<UiSyncEvent>,
+    last_played_id: &mut Option<String>,
+    rng_seed: &mut u64,
+) {
+    match act {
+        HotkeyAction::PlaySound { id, hold } => {
+            play_background_sound(engine, state, ui_tx, &id, hold, false, last_played_id);
+        }
+        HotkeyAction::StopHeldSound { id } => engine.stop_held_sound(&id),
+        HotkeyAction::PlayCategoryRandom { category_id } => {
+            let picked = {
+                let st = state.lock().unwrap();
+                let list: Vec<String> = st
+                    .sounds
+                    .iter()
+                    .filter(|s| !s.missing && s.category_id == category_id)
+                    .map(|s| s.id.clone())
+                    .collect();
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list[next_xorshift_index(rng_seed, list.len())].clone())
+                }
+            };
+            if let Some(id) = picked {
+                play_background_sound(engine, state, ui_tx, &id, false, true, last_played_id);
+            }
+        }
+        HotkeyAction::NumpadSlot { slot_1_to_9 } => {
+            let sid = {
+                let st = state.lock().unwrap();
+                st.visible_ids.get(slot_1_to_9.saturating_sub(1)).cloned()
+            };
+            if let Some(id) = sid {
+                play_background_sound(engine, state, ui_tx, &id, false, false, last_played_id);
+            }
+        }
+        HotkeyAction::StopAll => engine.stop_all(),
+        HotkeyAction::TogglePause => {
+            engine.toggle_pause();
+        }
+        HotkeyAction::PlayNext | HotkeyAction::PlayPrev => {
+            let delta: isize = if matches!(act, HotkeyAction::PlayNext) { 1 } else { -1 };
+            let target_id = {
+                let st = state.lock().unwrap();
+                if st.visible_ids.is_empty() {
+                    None
+                } else {
+                    let cur = last_played_id.as_deref().or(st.selected_id.as_deref());
+                    let pos = cur
+                        .and_then(|cid| st.visible_ids.iter().position(|x| x == cid))
+                        .unwrap_or(0);
+                    let next_pos =
+                        ((pos as isize + delta).rem_euclid(st.visible_ids.len() as isize)) as usize;
+                    st.visible_ids.get(next_pos).cloned()
+                }
+            };
+            if let Some(id) = target_id {
+                play_background_sound(engine, state, ui_tx, &id, false, true, last_played_id);
+            }
+        }
+        HotkeyAction::PlayRandom => {
+            let picked = {
+                let st = state.lock().unwrap();
+                let list: Vec<String> = st
+                    .sounds
+                    .iter()
+                    .filter(|s| !s.missing)
+                    .filter(|s| {
+                        st.filter_category_id
+                            .as_deref()
+                            .map(|c| s.category_id == c)
+                            .unwrap_or(true)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list[next_xorshift_index(rng_seed, list.len())].clone())
+                }
+            };
+            if let Some(id) = picked {
+                play_background_sound(engine, state, ui_tx, &id, false, true, last_played_id);
+            }
+        }
+        HotkeyAction::CyclePlayMode => {
+            let (new_mode, new_settings) = {
+                let mut st = state.lock().unwrap();
+                st.settings.play_mode = st.settings.play_mode.next();
+                (st.settings.play_mode, st.settings.clone())
+            };
+            engine.sync_settings(&new_settings, false);
+            let _ = ui_tx.send(UiSyncEvent::PlayModeChanged(new_mode));
+        }
+        HotkeyAction::ToggleHotkeys => {
+            let (enabled, tbl) = {
+                let mut st = state.lock().unwrap();
+                st.settings.hotkeys_enabled = !st.settings.hotkeys_enabled;
+                let tbl = build_hotkey_table(&st.sounds, &st.categories, &st.settings);
+                (st.settings.hotkeys_enabled, tbl)
+            };
+            hotkeys.update_table(tbl);
+            let _ = ui_tx.send(UiSyncEvent::HotkeysToggled(enabled));
+        }
+        HotkeyAction::ToggleAutoKeys => {
+            let enabled = {
+                let mut st = state.lock().unwrap();
+                st.settings.auto_keys_enabled = !st.settings.auto_keys_enabled;
+                st.settings.auto_keys_enabled
+            };
+            let _ = ui_tx.send(UiSyncEvent::AutoKeysToggled(enabled));
+        }
+        HotkeyAction::ToggleRecord => {
+            let _ = ui_tx.send(UiSyncEvent::ToggleRecord);
+        }
+        HotkeyAction::VolumeUp | HotkeyAction::VolumeDown => {
+            let (new_vol, new_settings) = {
+                let mut st = state.lock().unwrap();
+                st.settings.primary_volume = if matches!(act, HotkeyAction::VolumeUp) {
+                    (st.settings.primary_volume + 10).min(200)
+                } else {
+                    st.settings.primary_volume.saturating_sub(10)
+                };
+                (st.settings.primary_volume, st.settings.clone())
+            };
+            engine.sync_settings(&new_settings, false);
+            let _ = ui_tx.send(UiSyncEvent::PrimaryVolumeChanged(new_vol));
+        }
+    }
+}
+
 pub struct SounddeckApp {
     paths: LibraryPaths,
     data: LibraryData,
     cache: Arc<AudioCache>,
-    engine: AudioEngine,
+    engine: Arc<AudioEngine>,
     hotkeys: GlobalHotkeyMonitor,
-    hotkey_rx: mpsc::Receiver<HotkeyAction>,
+    shared_state: Arc<Mutex<SharedPlaybackState>>,
+    ui_sync_rx: mpsc::Receiver<UiSyncEvent>,
+    executor_stop: Arc<AtomicBool>,
     tray: TrayController,
     tray_rx: mpsc::Receiver<TrayCommand>,
-    auto_key: AutoKeyController,
+    is_admin: bool,
+    elevated_game_detected: bool,
+    last_elevation_poll: Instant,
 
     devices: Vec<AudioDeviceInfo>,
     snapshot: EngineSnapshot,
@@ -191,7 +442,7 @@ impl SounddeckApp {
         let paths = LibraryPaths::resolve(base_dir);
         let data = load_library(&paths);
         let cache = Arc::new(AudioCache::new());
-        let engine = AudioEngine::new(Arc::clone(&cache), &data.settings);
+        let engine = Arc::new(AudioEngine::new(Arc::clone(&cache), &data.settings));
         let (hk_tx, hk_rx) = mpsc::channel();
         let hotkeys = GlobalHotkeyMonitor::start(hk_tx, cc.egui_ctx.clone());
         let (tray_tx, tray_rx) = mpsc::channel();
@@ -201,6 +452,76 @@ impl SounddeckApp {
             data.settings.hotkeys_enabled,
         );
         let (meta_tx, meta_rx) = mpsc::channel();
+        let (ui_sync_tx, ui_sync_rx) = mpsc::channel();
+        let executor_stop = Arc::new(AtomicBool::new(false));
+        let shared_state = Arc::new(Mutex::new(SharedPlaybackState {
+            sounds: data.sounds.clone(),
+            categories: data.categories.clone(),
+            settings: data.settings.clone(),
+            visible_ids: data.sounds.iter().map(|s| s.id.clone()).collect(),
+            selected_id: None,
+            filter_category_id: None,
+        }));
+
+        // Execute hotkeys and 25ms PTT sync on a background thread so fullscreen/minimized games never pause them.
+        let stop_exec = Arc::clone(&executor_stop);
+        let engine_exec = Arc::clone(&engine);
+        let hotkeys_exec = hotkeys.clone();
+        let state_exec = Arc::clone(&shared_state);
+        let ctx_exec = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let mut auto_key = AutoKeyController::new();
+            let mut last_played_id: Option<String> = None;
+            let mut rng_seed: u64 = 0x517c_c1b7_2722_0a95;
+            while !stop_exec.load(Ordering::Relaxed) {
+                match hk_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(act) => {
+                        process_background_hotkey(
+                            act,
+                            &engine_exec,
+                            &hotkeys_exec,
+                            &state_exec,
+                            &ui_sync_tx,
+                            &mut last_played_id,
+                            &mut rng_seed,
+                        );
+                        while let Ok(more) = hk_rx.try_recv() {
+                            process_background_hotkey(
+                                more,
+                                &engine_exec,
+                                &hotkeys_exec,
+                                &state_exec,
+                                &ui_sync_tx,
+                                &mut last_played_id,
+                                &mut rng_seed,
+                            );
+                        }
+                        ctx_exec.request_repaint();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+
+                let ptt_cfg = {
+                    let st = state_exec.lock().unwrap();
+                    (
+                        st.settings.auto_keys_enabled,
+                        st.settings.auto_key_binding.clone(),
+                        st.settings.auto_key_mode == AutoKeyMode::HoldDuringPlay,
+                        st.settings.auto_key_only_mic_mode,
+                        st.settings.auto_key_only_hotkey,
+                        st.settings.play_mode.targets_mic(),
+                    )
+                };
+                let (ak_enabled, ak_binding, hold_mode, only_mic, only_hk, targets_mic) = ptt_cfg;
+                let should_ptt = ak_enabled
+                    && !ak_binding.is_empty()
+                    && (!only_mic || targets_mic)
+                    && engine_exec.ptt_voice_active(only_hk);
+                auto_key.sync(should_ptt, &ak_binding, hold_mode);
+            }
+            auto_key.release_all();
+        });
 
         let mut app = Self {
             paths,
@@ -208,10 +529,14 @@ impl SounddeckApp {
             cache,
             engine,
             hotkeys,
-            hotkey_rx: hk_rx,
+            shared_state,
+            ui_sync_rx,
+            executor_stop,
             tray,
             tray_rx,
-            auto_key: AutoKeyController::new(),
+            is_admin: is_process_elevated(),
+            elevated_game_detected: false,
+            last_elevation_poll: Instant::now(),
             devices: AudioEngine::list_devices(),
             snapshot: EngineSnapshot {
                 active_voices: Vec::new(),
@@ -352,38 +677,43 @@ impl SounddeckApp {
 
     fn sync_hotkey_table(&self) {
         let s = &self.data.settings;
-        let table = HotkeyTable {
-            enabled: s.hotkeys_enabled,
-            sound_bindings: self
-                .data
-                .sounds
-                .iter()
-                .filter(|x| !x.hotkey.is_empty() && !x.missing)
-                .map(|x| (x.id.clone(), x.hotkey.clone(), x.hotkey_hold))
-                .collect(),
-            category_bindings: self
-                .data
-                .categories
-                .iter()
-                .filter(|c| !c.hotkey.is_empty())
-                .map(|c| (c.id.clone(), c.hotkey.clone()))
-                .collect(),
-            numpad_enabled: s.numpad_grid.enabled,
-            numpad_modifier: s.numpad_grid.modifier.clone(),
-            stop_all: s.special_hotkeys.stop_all.clone(),
-            pause_resume: s.special_hotkeys.pause_resume.clone(),
-            play_next: s.special_hotkeys.play_next.clone(),
-            play_prev: s.special_hotkeys.play_prev.clone(),
-            play_random: s.special_hotkeys.play_random.clone(),
-            cycle_play_mode: s.special_hotkeys.cycle_play_mode.clone(),
-            toggle_hotkeys: s.special_hotkeys.toggle_hotkeys.clone(),
-            toggle_auto_keys: s.special_hotkeys.toggle_auto_keys.clone(),
-            toggle_record: s.special_hotkeys.toggle_record.clone(),
-            volume_up: s.special_hotkeys.volume_up.clone(),
-            volume_down: s.special_hotkeys.volume_down.clone(),
-        };
+        let table = build_hotkey_table(&self.data.sounds, &self.data.categories, s);
         self.hotkeys.update_table(table);
         self.tray.set_hotkeys_state(s.hotkeys_enabled);
+        let visible_ids: Vec<String> = self
+            .filtered_sound_indices()
+            .into_iter()
+            .map(|idx| self.data.sounds[idx].id.clone())
+            .collect();
+        let filter_cat = if self.filter == SidebarFilter::Category {
+            Some(self.selected_category_id.clone())
+        } else {
+            None
+        };
+        let mut st = self.shared_state.lock().unwrap();
+        st.sounds = self.data.sounds.clone();
+        st.categories = self.data.categories.clone();
+        st.settings = s.clone();
+        st.visible_ids = visible_ids;
+        st.selected_id = self.selected_sound_id.clone();
+        st.filter_category_id = filter_cat;
+    }
+
+    fn sync_shared_view_only(&self) {
+        let visible_ids: Vec<String> = self
+            .filtered_sound_indices()
+            .into_iter()
+            .map(|idx| self.data.sounds[idx].id.clone())
+            .collect();
+        let filter_cat = if self.filter == SidebarFilter::Category {
+            Some(self.selected_category_id.clone())
+        } else {
+            None
+        };
+        let mut st = self.shared_state.lock().unwrap();
+        st.visible_ids = visible_ids;
+        st.selected_id = self.selected_sound_id.clone();
+        st.filter_category_id = filter_cat;
     }
 
     fn schedule_missing_metadata(&mut self) {
@@ -596,15 +926,7 @@ impl SounddeckApp {
     }
 
     fn next_pseudo_random(&mut self, len: usize) -> usize {
-        if len <= 1 {
-            return 0;
-        }
-        let mut x = self.last_random_seed;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.last_random_seed = x;
-        (x as usize) % len
+        next_xorshift_index(&mut self.last_random_seed, len)
     }
 
     fn filtered_sound_indices(&self) -> Vec<usize> {
@@ -659,29 +981,6 @@ impl SounddeckApp {
             });
         }
         idxs
-    }
-
-    fn play_relative(&mut self, delta: isize) {
-        let visible = self.filtered_sound_indices();
-        if visible.is_empty() {
-            return;
-        }
-        let current_id = self
-            .snapshot
-            .active_voices
-            .last()
-            .map(|v| v.sound_id.clone())
-            .or_else(|| self.selected_sound_id.clone());
-
-        let pos = current_id
-            .as_deref()
-            .and_then(|cid| visible.iter().position(|&idx| self.data.sounds[idx].id == cid))
-            .unwrap_or(0);
-
-        let next_pos = ((pos as isize + delta).rem_euclid(visible.len() as isize)) as usize;
-        let target_id = self.data.sounds[visible[next_pos]].id.clone();
-        self.selected_sound_id = Some(target_id.clone());
-        self.play_sound_by_id(&target_id, false, true, 0.0);
     }
 
     fn play_random_from(&mut self, category_filter: Option<&str>) {
@@ -930,62 +1229,48 @@ impl eframe::App for SounddeckApp {
             self.save_now(false);
         }
 
-        // Drain global hotkey events.
-        while let Ok(act) = self.hotkey_rx.try_recv() {
-            match act {
-                HotkeyAction::PlaySound { id, hold } => self.play_sound_by_id(&id, hold, true, 0.0),
-                HotkeyAction::StopHeldSound { id } => self.engine.stop_held_sound(&id),
-                HotkeyAction::PlayCategoryRandom { category_id } => {
-                    self.play_random_from(Some(&category_id));
+        // Sync UI metadata/settings changes produced on the background hotkey executor thread.
+        let mut bg_save_needed = false;
+        while let Ok(ev) = self.ui_sync_rx.try_recv() {
+            match ev {
+                UiSyncEvent::PlayedSound { id, select } => {
+                    if let Some(item) = self.data.sounds.iter_mut().find(|s| s.id == id) {
+                        item.play_count += 1;
+                        item.missing = false;
+                    }
+                    if select {
+                        self.selected_sound_id = Some(id);
+                    }
+                    bg_save_needed = true;
                 }
-                HotkeyAction::NumpadSlot { slot_1_to_9 } => {
-                    let visible = self.filtered_sound_indices();
-                    if let Some(&idx) = visible.get(slot_1_to_9 - 1) {
-                        let sid = self.data.sounds[idx].id.clone();
-                        self.play_sound_by_id(&sid, false, true, 0.0);
+                UiSyncEvent::MissingSound(id) => {
+                    if let Some(item) = self.data.sounds.iter_mut().find(|s| s.id == id) {
+                        item.missing = true;
                     }
                 }
-                HotkeyAction::StopAll => self.engine.stop_all(),
-                HotkeyAction::TogglePause => {
-                    self.engine.toggle_pause();
+                UiSyncEvent::PlayModeChanged(mode) => {
+                    self.data.settings.play_mode = mode;
+                    bg_save_needed = true;
                 }
-                HotkeyAction::PlayNext => self.play_relative(1),
-                HotkeyAction::PlayPrev => self.play_relative(-1),
-                HotkeyAction::PlayRandom => {
-                    let cat_filter = if self.filter == SidebarFilter::Category {
-                        Some(self.selected_category_id.clone())
-                    } else {
-                        None
-                    };
-                    self.play_random_from(cat_filter.as_deref());
+                UiSyncEvent::HotkeysToggled(enabled) => {
+                    self.data.settings.hotkeys_enabled = enabled;
+                    self.tray.set_hotkeys_state(enabled);
+                    bg_save_needed = true;
                 }
-                HotkeyAction::CyclePlayMode => {
-                    self.data.settings.play_mode = self.data.settings.play_mode.next();
-                    self.engine.sync_settings(&self.data.settings, false);
-                    self.save_now(false);
+                UiSyncEvent::AutoKeysToggled(enabled) => {
+                    self.data.settings.auto_keys_enabled = enabled;
+                    bg_save_needed = true;
                 }
-                HotkeyAction::ToggleHotkeys => {
-                    self.data.settings.hotkeys_enabled = !self.data.settings.hotkeys_enabled;
-                    self.save_now(false);
+                UiSyncEvent::PrimaryVolumeChanged(vol) => {
+                    self.data.settings.primary_volume = vol;
+                    bg_save_needed = true;
                 }
-                HotkeyAction::ToggleAutoKeys => {
-                    self.data.settings.auto_keys_enabled = !self.data.settings.auto_keys_enabled;
-                    self.save_now(false);
-                }
-                HotkeyAction::ToggleRecord => self.toggle_recording(),
-                HotkeyAction::VolumeUp => {
-                    self.data.settings.primary_volume =
-                        (self.data.settings.primary_volume + 10).min(200);
-                    self.engine.sync_settings(&self.data.settings, false);
-                    self.save_now(false);
-                }
-                HotkeyAction::VolumeDown => {
-                    self.data.settings.primary_volume =
-                        self.data.settings.primary_volume.saturating_sub(10);
-                    self.engine.sync_settings(&self.data.settings, false);
-                    self.save_now(false);
-                }
+                UiSyncEvent::ToggleRecord => self.toggle_recording(),
+                UiSyncEvent::ErrorToast(err) => self.show_toast(err, true),
             }
+        }
+        if bg_save_needed {
+            self.save_now(false);
         }
 
         // Drain system tray commands.
@@ -1019,32 +1304,14 @@ impl eframe::App for SounddeckApp {
         }
 
         self.snapshot = self.engine.snapshot();
+        self.sync_shared_view_only();
 
-        // Sync Voice Test result automatically when 3-second test completes.
-        if let Some(db) = self.snapshot.voice_test_result_db {
-            if self.settings_open && self.settings_tab == SettingsTab::Normalize {
-                // Keep UI showing result; user can click Apply or it auto-updates once.
-                let _ = db;
+        if !self.is_admin && self.last_elevation_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_elevation_poll = Instant::now();
+            if is_foreground_elevated() {
+                self.elevated_game_detected = true;
             }
         }
-
-        // Sync Auto Keys Push-to-Talk automation.
-        let s = &self.data.settings;
-        let should_ptt = s.auto_keys_enabled
-            && !s.auto_key_binding.is_empty()
-            && !self.snapshot.active_voices.is_empty()
-            && (!s.auto_key_only_mic_mode || s.play_mode.targets_mic())
-            && (!s.auto_key_only_hotkey
-                || self
-                    .snapshot
-                    .active_voices
-                    .iter()
-                    .any(|v| v.triggered_by_hotkey));
-        self.auto_key.sync(
-            should_ptt,
-            &s.auto_key_binding,
-            s.auto_key_mode == AutoKeyMode::HoldDuringPlay,
-        );
 
         // Periodic 5-minute working backup just like Steam Soundpad.
         if self.last_backup_at.elapsed() >= Duration::from_secs(300) {
@@ -1180,7 +1447,7 @@ impl eframe::App for SounddeckApp {
         if self.default_mic_switched_to_cable {
             let _ = set_windows_audio_routing(false);
         }
-        self.auto_key.release_all();
+        self.executor_stop.store(true, Ordering::Release);
         self.hotkeys.stop();
         self.engine.shutdown();
         self.tray.stop();
@@ -1429,6 +1696,30 @@ impl SounddeckApp {
                         };
                         ui.label(egui::RichText::new(stop_lbl).small().color(c.text_muted))
                             .on_hover_text(hotkey_tooltip(&self.data.settings.special_hotkeys.stop_all));
+                        if self.is_admin {
+                            ui.label(
+                                egui::RichText::new("Режим: Администратор")
+                                    .small()
+                                    .color(c.live),
+                            );
+                        } else if self.elevated_game_detected {
+                            if ui
+                                .small_button(
+                                    egui::RichText::new("Перезапуск от админа (для игры)")
+                                        .color(c.accent),
+                                )
+                                .on_hover_text("Обнаружено окно от администратора: перезапустите Sounddeck с правами администратора, чтобы бинды работали поверх него")
+                                .clicked()
+                            {
+                                match relaunch_as_admin() {
+                                    Ok(()) => {
+                                        self.exiting = true;
+                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    Err(e) => self.show_toast(e, true),
+                                }
+                            }
+                        }
                     });
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3229,6 +3520,7 @@ impl SounddeckApp {
     }
 
     fn render_settings_hotkeys(&mut self, ui: &mut egui::Ui) {
+        let c = ThemeColors::for_mode(self.data.settings.dark_theme);
         egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
             ui.label(egui::RichText::new("Специальные горячие клавиши").strong());
             ui.add_space(4.0);
@@ -3347,6 +3639,34 @@ impl SounddeckApp {
             {
                 ak_changed = true;
             }
+
+            ui.separator();
+            ui.label(egui::RichText::new("Захват клавиш поверх игр (Raw Input + права)").strong());
+            ui.horizontal(|ui| {
+                if self.is_admin {
+                    ui.label(
+                        egui::RichText::new("Запущено от администратора: захват работает поверх любых игр")
+                            .color(c.live),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Права: обычные (игры от админа могут блокировать бинды)")
+                            .color(c.text_muted),
+                    );
+                    if ui
+                        .button("Перезапустить от администратора")
+                        .clicked()
+                    {
+                        match relaunch_as_admin() {
+                            Ok(()) => {
+                                self.exiting = true;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => self.show_toast(e, true),
+                        }
+                    }
+                }
+            });
 
             ui.separator();
             if ui
