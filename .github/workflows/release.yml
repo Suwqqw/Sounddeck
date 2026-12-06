@@ -1,0 +1,40 @@
+name: Build and Release Windows Portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build static Windows release
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$($env:USERPROFILE)\.cargo=cargo_home --remap-path-prefix=$PWD=sounddeck --remap-path-prefix=$($env:USERPROFILE)=user"
+          cargo test --locked
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force -Path dist/Sounddeck | Out-Null
+          Copy-Item target/release/sounddeck.exe dist/Sounddeck/Sounddeck.exe -Force
+          Copy-Item setup.bat, run.bat, install_vbcable_safe.bat, install_vbcable_safe.ps1, README.md, LICENSE dist/Sounddeck/ -Force
+          Copy-Item assets, scripts dist/Sounddeck/ -Recurse -Force
+          Compress-Archive -Path dist/Sounddeck/* -DestinationPath dist/Sounddeck-Windows-Portable.zip -Force
+
+      - name: Attach Release Assets
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Sounddeck/Sounddeck.exe
+            dist/Sounddeck-Windows-Portable.zip
