@@ -5,14 +5,19 @@ cd /d "%~dp0"
 
 echo === Sounddeck Auto Setup ===
 if not exist "%~dp0Sounddeck.exe" (
+    echo [i] Sounddeck.exe не найден, скачиваю готовый релиз...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Suwqqw/Sounddeck/releases/latest/download/Sounddeck.exe' -OutFile '%~dp0Sounddeck.exe' } catch { exit 1 }"
+)
+
+if not exist "%~dp0Sounddeck.exe" (
     where cargo >nul 2>nul
     if errorlevel 1 (
-        echo [!] Rust (cargo) не найден и Sounddeck.exe отсутствует.
-        echo Установите Rust с https://rustup.rs/ и перезапустите setup.bat.
+        echo [!] Не удалось скачать Sounddeck.exe и Rust ^(cargo^) не установлен.
+        echo Скачайте готовый архив с https://github.com/Suwqqw/Sounddeck/releases/latest
         pause
         exit /b 1
     )
-    echo Сборка Sounddeck (Release)...
+    echo Сборка Sounddeck ^(Release^)...
     cargo build --release
     if errorlevel 1 (
         echo [!] Ошибка сборки.
